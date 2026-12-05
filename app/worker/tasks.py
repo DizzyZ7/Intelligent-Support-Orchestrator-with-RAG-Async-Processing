@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import httpx
 
-from celery.exceptions import Retry
+from celery.exceptions import MaxRetriesExceededError, Retry
 from app.core.celery_app import celery_app
 from app.services.idempotency import TicketLease
 
@@ -67,7 +67,7 @@ def process_ticket_task(self, ticket_id: int, user_query: str):
             except Exception as cleanup_error:
                 logger.warning("Ticket %s lease release failed: %s", ticket_id, type(cleanup_error).__name__)
             raise
-    except Retry:
+    except (Retry, MaxRetriesExceededError):
         raise
     except (ValueError, httpx.HTTPStatusError) as exc:
         if isinstance(exc, httpx.HTTPStatusError) and (exc.response.status_code == 429 or exc.response.status_code >= 500):
