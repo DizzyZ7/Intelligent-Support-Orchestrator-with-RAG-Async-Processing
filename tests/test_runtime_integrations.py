@@ -111,7 +111,9 @@ def test_worker_calls_rag_then_private_note(monkeypatch):
     assert result == {"status": "success", "ticket_id": 42}
     rag.assert_called_once_with("Question")
     note.assert_called_once_with(42, "Internal draft\n\n[marker]")
+    lease.renew.assert_called_once()
     lease.complete.assert_called_once()
+    lease.close.assert_called_once()
 
 
 def test_worker_skips_completed_ticket(monkeypatch):
@@ -129,17 +131,86 @@ def test_worker_skips_completed_ticket(monkeypatch):
     note.assert_not_called()
 
 
-def test_worker_skips_concurrent_ticket(monkeypatch):
+def test_worker_retries_concurrent_ticket_without_publishing(monkeypatch):
+    from celery.exceptions import Retry
     from app.worker import tasks
 
     lease = Mock()
     lease.acquire.return_value = "busy"
+    lease.retry_after.return_value = 601
     monkeypatch.setattr(tasks, "TicketLease", Mock(return_value=lease))
     note = Mock()
+    rag = Mock()
+    monkeypatch.setattr(tasks, "generate_rag_answer", rag)
     monkeypatch.setattr(tasks, "post_comment_to_ticket", note)
-    assert tasks.process_ticket_task.run(42, "Question")["status"] == "in_progress"
+    retry = Mock(side_effect=Retry("busy lease"))
+    monkeypatch.setattr(tasks.process_ticket_task, "retry", retry)
+    with pytest.raises(Retry):
+        tasks.process_ticket_task.run(42, "Question")
+    retry.assert_called_once_with(countdown=601)
+    rag.assert_not_called()
     note.assert_not_called()
+    lease.release.assert_not_called()
+    lease.close.assert_called_once()
 
+
+def test_worker_lost_lease_never_publishes(monkeypatch):
+    from celery.exceptions import Retry
+    from app.worker import tasks
+
+    lease = Mock()
+    lease.acquire.return_value = "acquired"
+    lease.renew.side_effect = RuntimeError("lease lost")
+    monkeypatch.setattr(tasks, "TicketLease", Mock(return_value=lease))
+    monkeypatch.setattr(tasks, "note_exists", Mock(return_value=False))
+    monkeypatch.setattr(tasks, "generate_rag_answer", Mock(return_value="draft"))
+    note = Mock()
+    monkeypatch.setattr(tasks, "post_comment_to_ticket", note)
+    retry = Mock(side_effect=Retry("lease lost"))
+    monkeypatch.setattr(tasks.process_ticket_task, "retry", retry)
+    with pytest.raises(Retry):
+        tasks.process_ticket_task.run(42, "Question")
+    note.assert_not_called()
+    lease.complete.assert_not_called()
+    lease.release.assert_called_once()
+    lease.close.assert_called_once()
+    assert retry.call_args.kwargs["countdown"] == 60
+
+
+def test_worker_reconciles_after_remote_write_failure(monkeypatch):
+    from celery.exceptions import Retry
+    from app.worker import tasks
+
+    first, second = Mock(), Mock()
+    first.acquire.return_value = second.acquire.return_value = "acquired"
+    first.complete.side_effect = RuntimeError("Redis unavailable after PUT")
+    monkeypatch.setattr(tasks, "TicketLease", Mock(side_effect=[first, second]))
+    monkeypatch.setattr(tasks, "note_exists", Mock(side_effect=[False, True]))
+    rag = Mock(return_value="draft")
+    note = Mock()
+    monkeypatch.setattr(tasks, "generate_rag_answer", rag)
+    monkeypatch.setattr(tasks, "post_comment_to_ticket", note)
+    monkeypatch.setattr(tasks.process_ticket_task, "retry", Mock(side_effect=Retry("retry")))
+    with pytest.raises(Retry):
+        tasks.process_ticket_task.run(42, "Question")
+    assert tasks.process_ticket_task.run(42, "Question")["status"] == "already_processed"
+    note.assert_called_once()
+    rag.assert_called_once()
+    second.complete.assert_called_once()
+    first.close.assert_called_once()
+    second.close.assert_called_once()
+
+
+def test_worker_delivery_policy():
+    from app.worker.tasks import process_ticket_task, TASK_SOFT_LIMIT, TASK_HARD_LIMIT
+    from app.services.idempotency import LEASE_SECONDS
+
+    assert process_ticket_task.acks_late is True
+    assert process_ticket_task.reject_on_worker_lost is True
+    assert process_ticket_task.soft_time_limit == TASK_SOFT_LIMIT
+    assert process_ticket_task.time_limit == TASK_HARD_LIMIT
+    assert 0 < TASK_SOFT_LIMIT < TASK_HARD_LIMIT < LEASE_SECONDS
+    assert process_ticket_task.max_retries == 3
 
 
 def test_worker_reconciles_existing_zendesk_note(monkeypatch):
